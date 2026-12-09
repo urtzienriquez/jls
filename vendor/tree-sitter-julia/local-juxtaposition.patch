@@ -1,0 +1,134 @@
+diff --git a/grammar.js b/grammar.js
+index 257846f..4902600 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -160,10 +160,10 @@ export default grammar({
+     $._content_str_3_raw,
+     $._end_cmd,
+     $._end_str,
++    $._immediate_identifier,
+   ],
+ 
+   conflicts: $ => [
+-    [$.juxtaposition_expression, $._primary_expression], // adjoint
+     [$.juxtaposition_expression, $._expression],
+     [$.matrix_row, $.comprehension_expression], // Comprehensions with newlines
+     [$.parenthesized_expression, $.tuple_expression],
+@@ -836,24 +836,36 @@ export default grammar({
+     )),
+ 
+     juxtaposition_expression: $ => prec.left(choice(
++      // (no space between: 2x, 2(x + 1), x'y; `@test a ≈ 1.05 atol = 0.1` has two arguments)
+       seq(
+         choice(
+           $.integer_literal,
+           $.float_literal,
+-          $.adjoint_expression,
+         ),
+-        $._primary_expression,
++        choice(
++          seq($._immediate_identifier, $._primary_expression),
++          seq($._immediate_paren, $.parenthesized_expression),
++          // (1 : n and 1 : f(n), ranges with spaces: not otherwise parsed)
++          seq($.quote_expression, optional(seq($._immediate_paren, alias($.tuple_expression, $.argument_list)))),
++        ),
+       ),
+-      // e.g. (a.b)u"K", foo()u"m", x[1]u"m"
++      seq($.adjoint_expression, $._immediate_identifier, $._primary_expression),
++      // e.g. (a.b)u"K", foo()u"m", x[1]u"m", [1, 2]u"m", f.(x)u"m"; (1+2)x, f(x)y (no space between)
+       seq(
+         choice(
+           $.parenthesized_expression,
+           $.tuple_expression,
+           $.call_expression,
++          $.broadcast_call_expression,
+           $.index_expression,
++          $.vector_expression,
++          $.matrix_expression,
++          $.comprehension_expression,
++        ),
++        choice(
++          seq($._immediate_prefixed_string, $.prefixed_string_literal),
++          seq($._immediate_identifier, $._primary_expression),
+         ),
+-        $._immediate_prefixed_string,
+-        $.prefixed_string_literal,
+       ),
+     )),
+ 
+diff --git a/src/scanner.c b/src/scanner.c
+index 3cecf2b..6799196 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -30,6 +30,7 @@ enum TokenType {
+     CONTENT_STR_3_RAW,
+     END_CMD,
+     END_STR,
++    IMMEDIATE_IDENTIFIER,
+ };
+ 
+ void *tree_sitter_julia_external_scanner_create() {
+@@ -100,6 +101,31 @@ static bool is_identifier_char(int32_t c) {
+     return is_identifier_start(c) || iswdigit(c) || c == '!';
+ }
+ 
++// Can an identifier juxtaposed with a bracketed expression start with this? (letters, not the
++// operator symbols that may follow it with no space: (a)⋅b, [1, 2]∈s)
++static bool is_juxtaposed_start(int32_t c) {
++    if (c < 0x80) return iswalpha(c) || c == '_';
++    if (c == 0xD7 || c == 0xF7 || c == 0xB1 || c == 0xAC || c == 0xB7) return false; // × ÷ ± ¬ ·
++    if (c >= 0x2010 && c <= 0x209F) return false; // punctuation (‖ † …), primes, super/subscripts
++    if (c >= 0x2190 && c <= 0x23FF) return false; // arrows, mathematical operators (∈ ⋅ √), ⌈ ⌊
++    if (c >= 0x25A0 && c <= 0x25FF) return false; // geometric shapes (◁ ▷)
++    if (c >= 0x27C0 && c <= 0x2BFF) return false; // more operators and arrows (⟂ ⟹ ⨳)
++    if (c >= 0x2E00 && c <= 0x2E7F) return false; // supplemental punctuation
++    return true;
++}
++
++// Words that may follow a bracketed expression with no space: (a)in b, f(x)where T
++static bool is_infix_keyword(const char *w) {
++    static const char *const keywords[] = {"in", "isa", "where", "for", "if", "end", "else", "elseif", "do",
++                                           "outer", "catch", "finally", "begin", NULL};
++    for (int i = 0; keywords[i]; i++) {
++        const char *a = w, *b = keywords[i];
++        while (*a && *a == *b) a++, b++;
++        if (!*a && !*b) return true;
++    }
++    return false;
++}
++
+ static bool scan_block_comment(TSLexer *lexer) {
+     // NOTE: The first `#=` is scanned by tree-sitter
+     bool after_eq = false;
+@@ -191,16 +217,28 @@ bool tree_sitter_julia_external_scanner_scan(void *payload, TSLexer *lexer, cons
+         return true;
+     }
+ 
+-    // Zero-width token: an identifier immediately followed by a string, e.g. u"K" in (a.b)u"K"
+-    if (valid_symbols[IMMEDIATE_PREFIXED_STRING] && is_identifier_start(lexer->lookahead)) {
++    // Zero-width tokens: an identifier immediately followed by a string, e.g. u"K" in (a.b)u"K";
++    // an identifier right after a bracketed expression (no space between), e.g. x in (1+2)x
++    bool recovering = valid_symbols[CONTENT_STR_1] && valid_symbols[END_CMD];
++    bool juxtaposed = valid_symbols[IMMEDIATE_IDENTIFIER] && !recovering && is_juxtaposed_start(lexer->lookahead);
++    if ((valid_symbols[IMMEDIATE_PREFIXED_STRING] || juxtaposed) && is_identifier_start(lexer->lookahead)) {
+         mark_end(lexer);
++        char word[8];
++        unsigned n = 0;
+         while (is_identifier_char(lexer->lookahead)) {
++            if (n < sizeof word - 1) word[n] = lexer->lookahead < 0x80 ? (char)lexer->lookahead : '?';
++            n++;
+             advance(lexer);
+         }
+-        if (lexer->lookahead == '"') {
++        word[n < sizeof word ? n : sizeof word - 1] = 0;
++        if (valid_symbols[IMMEDIATE_PREFIXED_STRING] && lexer->lookahead == '"') {
+             lexer->result_symbol = IMMEDIATE_PREFIXED_STRING;
+             return true;
+         }
++        if (juxtaposed && (n >= sizeof word || !is_infix_keyword(word))) {
++            lexer->result_symbol = IMMEDIATE_IDENTIFIER;
++            return true;
++        }
+     }
+ 
+     return false;

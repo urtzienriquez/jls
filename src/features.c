@@ -326,7 +326,30 @@ Json *prepare_rename(Doc *d, uint32_t off) {
   return doc_range(d, id.start, id.end);
 }
 
-Json *rename_symbol(Doc *d, uint32_t off, const char *new_name) {
+// a name in a keyword shorthand: f(x; name), (; name) are f(x; name = name), (; name = name): its
+// keyword stays (1: "name = new"); in a destructuring, (; name) = nt, it's the field's name too
+// (-1: the variable can't be renamed alone); else 0
+static int shorthand(Doc *d, uint32_t off) {
+  TSNode n = node_at(d, off);
+  TSNode p = ts_node_parent(n);
+  if (!is(n, "identifier") || ts_node_start_byte(n) != off || (!is(p, "argument_list") && !is(p, "tuple_expression")))
+    return 0;
+  bool semi = false;
+  for (uint32_t i = 0; i < ts_node_child_count(p); i++) {
+    TSNode c = ts_node_child(p, i);
+    if (ts_node_start_byte(c) >= off) break;
+    if (!ts_node_is_named(c) && !strcmp(ts_node_type(c), ";")) semi = true;
+  }
+  if (!semi) return 0;
+  char name[256];
+  node_text(d, n, name, sizeof name);
+  const Def *df = d->an ? resolve(d->an, name, off) : NULL;
+  if (df && df->start == off) return is(p, "tuple_expression") ? -1 : 0; // (f(x; name): a keyword parameter)
+  return 1;
+}
+
+Json *rename_symbol(Doc *d, uint32_t off, const char *new_name, const char **err) {
+  *err = "nothing to rename here (or not a valid name)";
   if (!valid_name(new_name) || !prepare_rename(d, off)) return NULL;
   Json *locs = references(d, off, true);
   if (!locs) return NULL;
@@ -334,11 +357,28 @@ Json *rename_symbol(Doc *d, uint32_t off, const char *new_name) {
   Json *changes = json_set(edit, "changes", json_obj());
   for (Json *l = locs->child; l; l = l->next) {
     const char *uri = json_get_str(l, "uri", "");
+    Doc *ld = doc_get(uri);
+    uint32_t lo = ld ? doc_offset(ld, json_get(json_get(l, "range"), "start")) : 0;
+    int sh = ld ? shorthand(ld, lo) : 0;
+    if (sh < 0) {
+      *err = "it's destructured by field name ((; name) = ...): rename the field too, or write name = x.name";
+      json_free(edit);
+      json_free(locs);
+      return NULL;
+    }
     Json *arr = json_get(changes, uri);
     if (!arr) arr = json_set(changes, uri, json_arr());
     Json *e = json_push(arr, json_obj());
     json_set(e, "range", json_clone(json_get(l, "range")));
-    json_set(e, "newText", json_str(new_name));
+    if (sh > 0) {
+      char text[600], old[256];
+      uint32_t le = doc_offset(ld, json_get(json_get(l, "range"), "end"));
+      snprintf(old, sizeof old, "%.*s", (int)(le - lo), ld->text + lo);
+      snprintf(text, sizeof text, "%s = %s", old, new_name);
+      json_set(e, "newText", json_str(text));
+    } else {
+      json_set(e, "newText", json_str(new_name));
+    }
   }
   json_free(locs);
   return edit;

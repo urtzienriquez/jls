@@ -43,6 +43,7 @@ char *file_read(const char *path, size_t *len); // NULL on error
 bool file_write_atomic(const char *path, const char *data, size_t len);
 bool mkdirs(const char *path);
 long long file_mtime_ns(const char *path); // -1 if missing
+const char *jls_cache_dir(void); // $XDG_CACHE_HOME/jls, else ~/.cache/jls (made if missing)
 
 bool is_ident_char(unsigned char c); // Julia identifier characters (letters, digits, _ !, UTF-8)
 bool starts_with(const char *s, const char *prefix);

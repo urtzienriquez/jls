@@ -1,5 +1,5 @@
 // dump: a file's analysis (definitions, scopes, imports, unresolved names), for debugging jls.
-// usage: dump FILE [-q] (-q: only timings and counts)
+// usage: dump FILE [-q | -t] (-q: only timings and counts; -t: the syntax tree)
 #define _GNU_SOURCE
 #include "jls.h"
 
@@ -15,6 +15,7 @@ static const char *kinds[] = {"var", "const", "func", "macro", "struct", "abstra
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
   bool quiet = argc > 2 && !strcmp(argv[2], "-q");
+  bool tree = argc > 2 && !strcmp(argv[2], "-t");
   size_t len;
   char *text = file_read(argv[1], &len);
   if (!text) return 1;
@@ -24,6 +25,12 @@ int main(int argc, char **argv) {
   Doc *d = doc_open(uri, text, 0, NULL);
   double t1 = now_ms();
   Analysis *a = d->an;
+  if (tree) {
+    char *sx = ts_node_string(ts_tree_root_node(d->tree));
+    printf("%s\n", sx);
+    free(sx);
+    return 0;
+  }
   printf("%s: %d lines, parse+analysis %.2f ms; %d defs, %d scopes, %d refs, %d usings, %d includes, %d exports\n",
          argv[1], d->nlines, t1 - t0, a->ndefs, a->nscopes, a->nrefs, a->nusings, a->nincludes, a->nexports);
   t0 = now_ms();

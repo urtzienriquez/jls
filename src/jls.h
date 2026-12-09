@@ -104,6 +104,13 @@ typedef struct {
   bool exported;     // in the module's export list
   bool in_macro;     // inside a macro call that may treat code its own way (@unpack, @eval, ...)
   int used;          // references to it (locals only; diagnostics)
+  // SYM_FUNC: the arguments the method takes, from its signature
+  int nreq, npos;    // required positional ones; all positional ones (-1: any number, x...)
+  char **kws;        // its keyword arguments' names
+  int nkws;
+  bool kw_any;       // kw...
+  bool no_method;    // function f end: a name, no method
+  bool ctor_unknown; // SYM_STRUCT: inner constructors (or a macro's): its default constructor isn't
 } Def;
 
 typedef enum { SC_FILE, SC_MODULE, SC_FUNCTION, SC_LET, SC_LOOP, SC_COMPREHENSION, SC_STRUCT } ScopeKind;
@@ -160,6 +167,8 @@ struct Analysis {
   int nexports, cexports;
   TestSet *tests;
   int ntests, ctests;
+  char **macro_args; // identifiers in unknown top-level macro calls (@compound H2O: may define names)
+  int nmacro_args, cmacro_args;
   // defs by name: `order` sorts them by (name, scope, position); by_name: a name's first place in
   // it + 1; run_len: at that place, how many defs have the name
   Map by_name;
@@ -247,6 +256,8 @@ typedef struct Module {
   enum { MOD_UNKNOWN, MOD_BUILDING, MOD_LOADED, MOD_FAILED } state;
   bool from_source;  // indexed statically from the package's source (it wasn't precompiled)
   double failed_at;
+  bool missing;            // failed: not installed (tried again when the manifest changes)
+  long long manifest_mtime; // (the environment's manifest then)
   char *data;        // the index file (docstrings point into it)
   size_t data_len;
   char env_dir[4096]; // the environment it's built in
@@ -289,6 +300,12 @@ const Def *workspace_find(const char *name, const Doc *from, Doc **where);
 void workspace_foreach_def(const char *name, const Doc *from, void (*fn)(Doc *, const Def *, void *), void *ud);
 // the project documents that include() this one (a package's main file, for its other files)
 int workspace_includers(Doc *d, Doc **out, int max);
+// a name a document's includers import (import A, using A: x): NULL if none
+const Def *workspace_includer_import(Doc *d, const char *name, Doc **where);
+// might an unknown macro call of the project define this name? (@compound H2O: molH₂O)
+bool workspace_macro_may_define(const char *name, const Doc *from);
+// the module a global def belongs to ("Proj", "Proj.Sub"; "": Main)
+void workspace_def_module(Doc *d, const Def *df, char *out, size_t n);
 
 // ---------------------------------------------------------------------------------------------
 // the worker Julia (jworker.c): formatting
@@ -322,7 +339,7 @@ Json *workspace_symbols(const char *query);
 Json *definition(Doc *d, uint32_t off);
 Json *references(Doc *d, uint32_t off, bool include_decl);
 Json *highlights(Doc *d, uint32_t off);
-Json *rename_symbol(Doc *d, uint32_t off, const char *new_name);
+Json *rename_symbol(Doc *d, uint32_t off, const char *new_name, const char **err); // (NULL: *err says why)
 Json *prepare_rename(Doc *d, uint32_t off);
 Json *hover(Doc *d, uint32_t off);
 Json *signature_help(Doc *d, uint32_t off);

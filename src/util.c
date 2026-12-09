@@ -253,3 +253,13 @@ void jlog(const char *fmt, ...) {
   fflush(log_file);
   pthread_mutex_unlock(&log_mu);
 }
+
+const char *jls_cache_dir(void) {
+  static char dir[4096];
+  if (dir[0]) return dir;
+  const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+  if (xdg && xdg[0] == '/') snprintf(dir, sizeof dir, "%s/jls", xdg); // (a relative one is to be ignored)
+  else snprintf(dir, sizeof dir, "%s/.cache/jls", home ? home : "/tmp");
+  mkdirs(dir);
+  return dir;
+}

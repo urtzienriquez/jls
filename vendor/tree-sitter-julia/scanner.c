@@ -30,6 +30,7 @@ enum TokenType {
     CONTENT_STR_3_RAW,
     END_CMD,
     END_STR,
+    IMMEDIATE_IDENTIFIER,
 };
 
 void *tree_sitter_julia_external_scanner_create() {
@@ -98,6 +99,31 @@ static bool is_identifier_start(int32_t c) {
 
 static bool is_identifier_char(int32_t c) {
     return is_identifier_start(c) || iswdigit(c) || c == '!';
+}
+
+// Can an identifier juxtaposed with a bracketed expression start with this? (letters, not the
+// operator symbols that may follow it with no space: (a)⋅b, [1, 2]∈s)
+static bool is_juxtaposed_start(int32_t c) {
+    if (c < 0x80) return iswalpha(c) || c == '_';
+    if (c == 0xD7 || c == 0xF7 || c == 0xB1 || c == 0xAC || c == 0xB7) return false; // × ÷ ± ¬ ·
+    if (c >= 0x2010 && c <= 0x209F) return false; // punctuation (‖ † …), primes, super/subscripts
+    if (c >= 0x2190 && c <= 0x23FF) return false; // arrows, mathematical operators (∈ ⋅ √), ⌈ ⌊
+    if (c >= 0x25A0 && c <= 0x25FF) return false; // geometric shapes (◁ ▷)
+    if (c >= 0x27C0 && c <= 0x2BFF) return false; // more operators and arrows (⟂ ⟹ ⨳)
+    if (c >= 0x2E00 && c <= 0x2E7F) return false; // supplemental punctuation
+    return true;
+}
+
+// Words that may follow a bracketed expression with no space: (a)in b, f(x)where T
+static bool is_infix_keyword(const char *w) {
+    static const char *const keywords[] = {"in", "isa", "where", "for", "if", "end", "else", "elseif", "do",
+                                           "outer", "catch", "finally", "begin", NULL};
+    for (int i = 0; keywords[i]; i++) {
+        const char *a = w, *b = keywords[i];
+        while (*a && *a == *b) a++, b++;
+        if (!*a && !*b) return true;
+    }
+    return false;
 }
 
 static bool scan_block_comment(TSLexer *lexer) {
@@ -191,14 +217,26 @@ bool tree_sitter_julia_external_scanner_scan(void *payload, TSLexer *lexer, cons
         return true;
     }
 
-    // Zero-width token: an identifier immediately followed by a string, e.g. u"K" in (a.b)u"K"
-    if (valid_symbols[IMMEDIATE_PREFIXED_STRING] && is_identifier_start(lexer->lookahead)) {
+    // Zero-width tokens: an identifier immediately followed by a string, e.g. u"K" in (a.b)u"K";
+    // an identifier right after a bracketed expression (no space between), e.g. x in (1+2)x
+    bool recovering = valid_symbols[CONTENT_STR_1] && valid_symbols[END_CMD];
+    bool juxtaposed = valid_symbols[IMMEDIATE_IDENTIFIER] && !recovering && is_juxtaposed_start(lexer->lookahead);
+    if ((valid_symbols[IMMEDIATE_PREFIXED_STRING] || juxtaposed) && is_identifier_start(lexer->lookahead)) {
         mark_end(lexer);
+        char word[8];
+        unsigned n = 0;
         while (is_identifier_char(lexer->lookahead)) {
+            if (n < sizeof word - 1) word[n] = lexer->lookahead < 0x80 ? (char)lexer->lookahead : '?';
+            n++;
             advance(lexer);
         }
-        if (lexer->lookahead == '"') {
+        word[n < sizeof word ? n : sizeof word - 1] = 0;
+        if (valid_symbols[IMMEDIATE_PREFIXED_STRING] && lexer->lookahead == '"') {
             lexer->result_symbol = IMMEDIATE_PREFIXED_STRING;
+            return true;
+        }
+        if (juxtaposed && (n >= sizeof word || !is_infix_keyword(word))) {
+            lexer->result_symbol = IMMEDIATE_IDENTIFIER;
             return true;
         }
     }

@@ -168,11 +168,7 @@ static void worker_start(void) {
   // the script: in the cache folder (written when it differs from the built-in one)
   static char script_path[4200];
   if (!script_path[0]) {
-    const char *home = getenv("HOME");
-    char dir[4096];
-    snprintf(dir, sizeof dir, "%s/.cache/jls", home ? home : "/tmp");
-    mkdirs(dir);
-    snprintf(script_path, sizeof script_path, "%s/worker.jl", dir);
+    snprintf(script_path, sizeof script_path, "%s/worker.jl", jls_cache_dir());
     size_t len;
     char *old = file_read(script_path, &len);
     if (!old || strcmp(old, jls_worker_source) != 0)

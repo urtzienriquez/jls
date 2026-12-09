@@ -1,6 +1,7 @@
 // Module indexes: what Base, the standard libraries and packages define, from files in
-// ~/.cache/jls/<julia version>/. Each is built once per module and version by a short-lived Julia
-// (julia/index.jl), one at a time and at low priority, that refuses to compile anything: a package
+// ~/.cache/jls/<julia version>/ (or $XDG_CACHE_HOME/jls/...). Each is built once per module and
+// version by a short-lived Julia (julia/index.jl), one at a time and at low priority, that
+// refuses to compile anything: a package
 // that isn't precompiled is indexed from its source here instead (its exports, definitions and
 // docstrings, statically). Nothing is loaded into a long-lived Julia, and opening a file never
 // waits for an index: features use what's there, and diagnostics are refreshed when more arrives.
@@ -51,12 +52,7 @@ static bool refresh_pending;
 
 static const char *cache(void) {
   if (cache_dir[0]) return cache_dir;
-  const char *xdg = getenv("XDG_CACHE_HOME");
-  const char *home = getenv("HOME");
-  snprintf(cache_dir, sizeof cache_dir, "%s/jls/v%s", xdg && *xdg ? xdg : home ? home : "/tmp",
-           julia_version()[0] ? julia_version() : "unknown");
-  if (!(xdg && *xdg)) snprintf(cache_dir, sizeof cache_dir, "%s/.cache/jls/v%s", home ? home : "/tmp",
-                               julia_version()[0] ? julia_version() : "unknown");
+  snprintf(cache_dir, sizeof cache_dir, "%s/v%s", jls_cache_dir(), julia_version()[0] ? julia_version() : "unknown");
   mkdirs(cache_dir);
   return cache_dir;
 }
@@ -206,15 +202,36 @@ typedef struct {
   Module *m;
   Str docs; // docstrings (Export.doc_off points into it)
   Map seen; // files read
+  Map pos;  // name -> its export's index + 1 (the array moves: by_name is built at the end)
   int cap;
   int depth;
 } Static;
 
-static void static_def(Static *st, Doc *d, const Def *df, bool exported_only_names) {
+static Export *static_export(Static *st, const char *name) {
+  int i = (int)(intptr_t)map_get(&st->pos, name) - 1;
+  return i >= 0 ? &st->m->exports[i] : NULL;
+}
+
+static Export *static_add(Static *st, const char *name) {
   Module *m = st->m;
-  if (map_get(&m->by_name, df->name) && df->kind != SYM_FUNC) return;
-  Export *x = map_get(&m->by_name, df->name);
-  if (x && df->kind == SYM_FUNC) { // another method
+  GROW(m->exports, m->nexports, st->cap);
+  Export *x = &m->exports[m->nexports++];
+  memset(x, 0, sizeof *x);
+  x->name = strdup(name);
+  map_put(&st->pos, name, (void *)(intptr_t)m->nexports);
+  return x;
+}
+
+static void static_def(Static *st, Doc *d, const Def *df, bool exported_only_names) {
+  Export *x = static_export(st, df->name);
+  bool fresh = !x || !x->file; // (or a name exported before its definition: filled in now)
+  if (!fresh && (df->kind != SYM_FUNC || x->kind != EXP_FUNCTION)) return;
+  if (df->kind == SYM_FUNC && df->no_method) {
+    if (!x) x = static_add(st, df->name); // (function f end: a name, its methods elsewhere)
+    x->kind = EXP_FUNCTION;
+    return;
+  }
+  if (!fresh) { // another method
     Str s = {0};
     if (x->sigs) str_cat(&s, x->sigs);
     char *sig = def_signature(d, df);
@@ -225,10 +242,7 @@ static void static_def(Static *st, Doc *d, const Def *df, bool exported_only_nam
     free(x->sigs);
     x->sigs = str_take(&s);
   } else {
-    GROW(m->exports, m->nexports, st->cap);
-    x = &m->exports[m->nexports++];
-    memset(x, 0, sizeof *x);
-    x->name = strdup(df->name);
+    if (!x) x = static_add(st, df->name);
     x->kind = df->kind == SYM_FUNC ? EXP_FUNCTION : df->kind == SYM_MACRO ? EXP_MACRO : df->kind == SYM_STRUCT ? EXP_TYPE
               : df->kind == SYM_ABSTRACT ? EXP_ABSTRACT : df->kind == SYM_MODULE ? EXP_MODULE : EXP_CONST;
     int line;
@@ -248,7 +262,6 @@ static void static_def(Static *st, Doc *d, const Def *df, bool exported_only_nam
       x->sigs = str_take(&s);
       free(sig);
     }
-    // (the map points into the array: rebuilt at the end, after it stops moving)
   }
   if (!x->doc_len) {
     char *doc = def_docstring(d, df);
@@ -283,18 +296,12 @@ static void static_file(Static *st, const char *path, int module_scope_def) {
     static_def(st, d, df, false);
   }
   for (int i = 0; i < a->nexports; i++) {
-    Export *x = NULL;
-    for (int k = 0; k < st->m->nexports; k++)
-      if (!strcmp(st->m->exports[k].name, a->exports[i])) x = &st->m->exports[k];
-    if (x) x->exported = true;
-    else { // (exported, defined elsewhere: a re-export)
-      GROW(st->m->exports, st->m->nexports, st->cap);
-      x = &st->m->exports[st->m->nexports++];
-      memset(x, 0, sizeof *x);
-      x->name = strdup(a->exports[i]);
+    Export *x = static_export(st, a->exports[i]);
+    if (!x) { // (exported before its definition, or defined elsewhere: a re-export)
+      x = static_add(st, a->exports[i]);
       x->kind = a->exports[i][0] == '@' ? EXP_MACRO : EXP_FUNCTION;
-      x->exported = true;
     }
+    x->exported = true;
   }
   char dir[PATH_MAX];
   snprintf(dir, sizeof dir, "%s", path);
@@ -330,6 +337,7 @@ static void index_from_source(Module *m) {
   m->data = st.docs.s ? st.docs.s : strdup("");
   m->data_len = st.docs.len;
   map_clear(&st.seen, NULL);
+  map_clear(&st.pos, NULL);
   m->from_source = true;
   m->state = MOD_LOADED;
   jlog("index: %s from its source (%d names; it isn't precompiled)", m->name, m->nexports);
@@ -380,6 +388,23 @@ static void start_builder(void) {
   jlog("index: building %s (%s)", m->name, current.env_dir);
 }
 
+// the newest of an environment's manifests (its state: packages installed or removed)
+static long long manifest_mtime(const char *env_dir) {
+  static const char *const names[] = {"Manifest.toml", "JuliaManifest.toml", NULL};
+  long long best = -1;
+  for (int i = 0; names[i]; i++)
+    for (int v = 0; v < 2; v++) {
+      char p[PATH_MAX + 64];
+      int major = 0, minor = 0;
+      sscanf(julia_version(), "%d.%d", &major, &minor);
+      if (v) snprintf(p, sizeof p, "%s/%.*s-v%d.%d.toml", env_dir, (int)strlen(names[i]) - 5, names[i], major, minor);
+      else snprintf(p, sizeof p, "%s/%s", env_dir, names[i]);
+      long long t = file_mtime_ns(p);
+      if (t > best) best = t;
+    }
+  return best;
+}
+
 static void builder_done(int status) {
   Module *m = current.m;
   builder = -1;
@@ -396,6 +421,8 @@ static void builder_done(int status) {
     if (m->state != MOD_LOADED) {
       m->state = MOD_FAILED;
       m->failed_at = now_ms();
+      m->missing = !strcmp(st, "missing") || !strcmp(st, "notinstalled");
+      if (m->missing) m->manifest_mtime = manifest_mtime(m->env_dir);
       jlog("index: %s failed (%s)", m->name, st[0] ? st : "the indexer failed");
     }
   }
@@ -539,7 +566,12 @@ bool index_ready(Module *m) {
   if (!m) return false;
   if (m->state == MOD_LOADED) return true;
   if (m->state == MOD_BUILDING) return false;
-  if (m->state == MOD_FAILED && now_ms() - m->failed_at < 600000) return false; // (tried again in 10 minutes)
+  if (m->state == MOD_FAILED && m->missing) { // (not installed: again once the manifest changes)
+    if (manifest_mtime(m->env_dir) == m->manifest_mtime) return false;
+    m->missing = false;
+  } else if (m->state == MOD_FAILED && now_ms() - m->failed_at < 600000) {
+    return false; // (tried again in 10 minutes)
+  }
   char st[64];
   if (m->state == MOD_UNKNOWN && load_file(m, m->file, st, sizeof st)) {
     m->state = MOD_LOADED;
@@ -653,15 +685,17 @@ Module *index_module_named(Doc *d, uint32_t off, const char *qual) {
   snprintf(head, sizeof head, "%s", path);
   char *dot = strchr(head, '.');
   if (dot) *dot = 0;
-  // import A as B / using A: Sub (a def of the head)
+  // import A as B / using A: Sub (a def of the head; here, or where an includer includes this file)
+  Doc *src = d;
   const Def *df = d->an ? resolve(d->an, head, off) : NULL;
+  if (!df) df = workspace_includer_import(d, head, &src);
   if (df && df->kind == SYM_IMPORT && df->type) {
     // the module the name stands for: using A.B (B: A.B), import A as B (B: A), using A: Sub (A.Sub)
     char mod[512];
     if (!strcmp(last_part_of(df->type), head)) snprintf(mod, sizeof mod, "%s", df->type);
     else snprintf(mod, sizeof mod, "%s.%s", df->type, head);
-    for (int i = 0; d->an && i < d->an->nusings; i++) {
-      Using *u = &d->an->usings[i];
+    for (int i = 0; src->an && i < src->an->nusings; i++) {
+      Using *u = &src->an->usings[i];
       if (u->alias && !strcmp(u->alias, head)) snprintf(mod, sizeof mod, "%s", u->module);
     }
     char full[600];
@@ -691,15 +725,17 @@ const Export *index_resolve(Doc *d, uint32_t off, const char *qual, const char *
     if (x && mod) *mod = m;
     return x;
   }
-  // using A: x / import A: x (a def in the document)
+  // using A: x / import A: x (a def in the document, or in an includer)
+  Doc *src = d;
   const Def *df = d->an ? resolve(d->an, name, off) : NULL;
+  if (!df) df = workspace_includer_import(d, name, &src);
   const Env *e = env_of(d->path);
   if (df && df->kind == SYM_IMPORT && df->type) {
     Module *m = index_module(e, df->type);
     const Export *x = NULL;
     // (using A: x as y: x is the name in A)
-    for (int i = 0; d->an && i < d->an->nusings; i++) {
-      Using *u = &d->an->usings[i];
+    for (int i = 0; src->an && i < src->an->nusings; i++) {
+      Using *u = &src->an->usings[i];
       for (int k = 0; k < u->nnames; k++)
         if (u->aliases[k] && !strcmp(u->aliases[k], name)) x = index_find(m, u->names[k]);
     }

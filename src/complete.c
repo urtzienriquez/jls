@@ -65,6 +65,14 @@ void parse_params(const char *sig, Params *p) {
       for (c++; *c && *c != '"'; c++)
         if (*c == '\\' && c[1]) c++;
       if (!*c) end = true;
+    } else if (!end && *c == '\'' && (c == sig || !(is_ident_char((unsigned char)c[-1]) || strchr(")]}'.", c[-1])))) {
+      // (a character default: '(', '"', '\''; not x' the adjoint)
+      const char *q = c + 1;
+      if (*q == '\\' && q[1]) // ('\n', '\u00e9')
+        for (q += 2; *q && *q != '\'' && q - c < 12; q++) {}
+      else if (*q)
+        for (q++; (*q & 0xC0) == 0x80; q++) {} // (the rest of a UTF-8 character)
+      if (*q == '\'') c = q;
     }
     if (end || (depth == 0 && (*c == ',' || *c == ';'))) {
       const char *s = start;

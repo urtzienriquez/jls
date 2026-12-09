@@ -480,3 +480,127 @@ int workspace_includers(Doc *d, Doc **out, int max) {
   doc_foreach(includer_in, &inc);
   return inc.n;
 }
+
+// a name the documents that include `d` bring in (import A, using A: x as y, using A: the module's
+// name), where `d` is included: files see what their includers import
+static const Def *includer_import(Doc *d, const char *name, Doc **where, int depth) {
+  Doc *inc[8];
+  int n = depth < 4 ? workspace_includers(d, inc, 8) : 0;
+  for (int k = 0; k < n; k++) {
+    Analysis *a = inc[k]->an;
+    for (int i = first_def(a, name); i >= 0; i = a->next_def[i])
+      if (a->defs[i].kind == SYM_IMPORT && scope_is_global(a, a->defs[i].scope)) {
+        if (where) *where = inc[k];
+        return &a->defs[i];
+      }
+    const Def *df = includer_import(inc[k], name, where, depth + 1);
+    if (df) return df;
+  }
+  return NULL;
+}
+
+const Def *workspace_includer_import(Doc *d, const char *name, Doc **where) {
+  return d->an ? includer_import(d, name, where, 0) : NULL;
+}
+
+// Unicode sub/superscript digits as ASCII ones (molH₂O and H2O)
+static void fold_digits(const char *s, char *out, size_t n) {
+  size_t o = 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p && o + 1 < n;) {
+    if (p[0] == 0xE2 && p[1] == 0x82 && p[2] >= 0x80 && p[2] <= 0x89) { // ₀-₉
+      out[o++] = (char)('0' + p[2] - 0x80);
+      p += 3;
+    } else if (p[0] == 0xE2 && p[1] == 0x81 && (p[2] == 0xB0 || (p[2] >= 0xB4 && p[2] <= 0xB9))) { // ⁰ ⁴-⁹
+      out[o++] = (char)(p[2] == 0xB0 ? '0' : '0' + p[2] - 0xB0);
+      p += 3;
+    } else if (p[0] == 0xC2 && (p[1] == 0xB9 || p[1] == 0xB2 || p[1] == 0xB3)) { // ¹ ² ³
+      out[o++] = p[1] == 0xB9 ? '1' : p[1] == 0xB2 ? '2' : '3';
+      p += 2;
+    } else {
+      out[o++] = (char)*p++;
+    }
+  }
+  out[o] = 0;
+}
+
+typedef struct {
+  const Doc *from;
+  char name[256];
+  bool found;
+} MacroArg;
+
+static void macro_arg_in(Doc *d, void *ud) {
+  MacroArg *m = ud;
+  if (m->found || !d->an || !same_project(m->from, d)) return;
+  for (int i = 0; i < d->an->nmacro_args && !m->found; i++) {
+    char arg[256];
+    fold_digits(d->an->macro_args[i], arg, sizeof arg);
+    if (strstr(m->name, arg)) m->found = true;
+  }
+}
+
+bool workspace_macro_may_define(const char *name, const Doc *from) {
+  MacroArg m = {from, "", false};
+  fold_digits(name, m.name, sizeof m.name);
+  doc_foreach(macro_arg_in, &m);
+  return m.found;
+}
+
+// the module a document's top level is in: its includer's where it includes it ("" : Main)
+static void doc_module(Doc *d, char *out, size_t n, int depth) {
+  out[0] = 0;
+  Doc *inc[1];
+  if (depth >= 6 || workspace_includers(d, inc, 1) < 1) return;
+  Analysis *a = inc[0]->an;
+  char dir[4096];
+  snprintf(dir, sizeof dir, "%s", inc[0]->path);
+  char *slash = strrchr(dir, '/');
+  if (slash) *slash = 0;
+  for (int i = 0; i < a->nincludes; i++) {
+    const char *p = a->includes[i].path;
+    char full[8200];
+    if (p[0] == '/') snprintf(full, sizeof full, "%s", p);
+    else snprintf(full, sizeof full, "%s/%s", dir, p);
+    char *r = realpath(full, NULL);
+    bool same = r && !strcmp(r, d->path);
+    free(r);
+    if (!same) continue;
+    char outer[1024];
+    doc_module(inc[0], outer, sizeof outer, depth + 1);
+    Str b = {0};
+    str_cat(&b, outer);
+    // (the modules around the include)
+    int path[32], np = 0;
+    for (int s = scope_at(a, a->includes[i].start); s > 0 && np < 32; s = a->scopes[s].parent)
+      if (a->scopes[s].kind == SC_MODULE && a->scopes[s].def >= 0) path[np++] = a->scopes[s].def;
+    while (np--) str_fmt(&b, "%s%s", b.len ? "." : "", a->defs[path[np]].name);
+    snprintf(out, n, "%s", b.s ? b.s : "");
+    free(b.s);
+    return;
+  }
+}
+
+void workspace_def_module(Doc *d, const Def *df, char *out, size_t n) {
+  static Map cache; // path -> its top level's module (until anything changes)
+  static unsigned epoch;
+  if (epoch != g_docs_epoch) {
+    map_clear(&cache, free);
+    epoch = g_docs_epoch;
+  }
+  char *top = map_get(&cache, d->path);
+  if (!top) {
+    char buf[1024];
+    doc_module(d, buf, sizeof buf, 0);
+    top = strdup(buf);
+    map_put(&cache, d->path, top);
+  }
+  Analysis *a = d->an;
+  Str b = {0};
+  str_cat(&b, top);
+  int path[32], np = 0;
+  for (int s = df->scope; s > 0 && np < 32; s = a->scopes[s].parent)
+    if (a->scopes[s].kind == SC_MODULE && a->scopes[s].def >= 0) path[np++] = a->scopes[s].def;
+  while (np--) str_fmt(&b, "%s%s", b.len ? "." : "", a->defs[path[np]].name);
+  snprintf(out, n, "%s", b.s ? b.s : "");
+  free(b.s);
+}

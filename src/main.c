@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 static bool shutting_down;
+static bool initialized; // (requests before `initialize`: an error)
 static Map dirty; // uri -> due time (ms, as a pointer-sized integer): diagnostics after a pause
 static double next_due = 1e300;
 
@@ -136,8 +137,26 @@ static void initialize(Json *params, Json *id) {
 
 static Doc *doc_of(Json *params) { return doc_get(json_get_str(json_get(params, "textDocument"), "uri", "")); }
 
+// the textDocument/ requests handled below
+static bool document_request(const char *method) {
+  static const char *const known[] = {
+      "completion", "hover", "signatureHelp", "definition", "declaration", "implementation", "references",
+      "documentHighlight", "documentSymbol", "codeAction", "prepareCallHierarchy", "prepareTypeHierarchy",
+      "codeLens", "foldingRange", "selectionRange", "documentLink", "semanticTokens/full",
+      "semanticTokens/full/delta", "semanticTokens/range", "prepareRename", "rename", "formatting",
+      "rangeFormatting", NULL};
+  if (!starts_with(method, "textDocument/")) return false;
+  for (int i = 0; known[i]; i++)
+    if (!strcmp(method + 13, known[i])) return true;
+  return false;
+}
+
 static void handle_request(const char *method, Json *params, Json *id) {
-  if (!strcmp(method, "initialize")) return initialize(params, id);
+  if (!strcmp(method, "initialize")) {
+    initialized = true;
+    return initialize(params, id);
+  }
+  if (!initialized) return lsp_error(id, -32002, "the server isn't initialized");
   if (!strcmp(method, "shutdown")) {
     shutting_down = true;
     lsp_respond(id, NULL);
@@ -149,6 +168,7 @@ static void handle_request(const char *method, Json *params, Json *id) {
   if (!strcmp(method, "callHierarchy/outgoingCalls")) return lsp_respond(id, call_hierarchy_outgoing(json_get(params, "item")));
   if (!strcmp(method, "typeHierarchy/supertypes")) return lsp_respond(id, type_hierarchy_supertypes(json_get(params, "item")));
   if (!strcmp(method, "typeHierarchy/subtypes")) return lsp_respond(id, type_hierarchy_subtypes(json_get(params, "item")));
+  if (!document_request(method)) return lsp_error(id, -32601, "method not supported");
   Doc *d = doc_of(params);
   if (!d) return lsp_respond(id, NULL);
   uint32_t off = doc_offset(d, json_get(params, "position"));
@@ -174,9 +194,10 @@ static void handle_request(const char *method, Json *params, Json *id) {
   else if (!strcmp(method, "textDocument/semanticTokens/range")) lsp_respond(id, semantic_tokens(d, json_get(params, "range"), NULL));
   else if (!strcmp(method, "textDocument/prepareRename")) lsp_respond(id, prepare_rename(d, off));
   else if (!strcmp(method, "textDocument/rename")) {
-    Json *edit = rename_symbol(d, off, json_get_str(params, "newName", ""));
+    const char *err;
+    Json *edit = rename_symbol(d, off, json_get_str(params, "newName", ""), &err);
     if (edit) lsp_respond(id, edit);
-    else lsp_error(id, -32602, "nothing to rename here (or not a valid name)");
+    else lsp_error(id, -32602, err);
   } else if (!strcmp(method, "textDocument/formatting")) formatting(d, 0, -1, id);
   else if (!strcmp(method, "textDocument/rangeFormatting")) {
     Json *range = json_get(params, "range");
@@ -189,6 +210,7 @@ static void handle_request(const char *method, Json *params, Json *id) {
 }
 
 static void handle_notification(const char *method, Json *params) {
+  if (!initialized && strcmp(method, "exit") != 0) return; // (before `initialize`: dropped)
   if (!strcmp(method, "exit")) {
     index_stop();
     worker_stop();

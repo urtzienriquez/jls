@@ -70,8 +70,10 @@ static bool defined_somewhere(Doc *d, const Ref *r) {
   if (resolve_in(d->an, r->name, r->start, r->scope)) return true;
   Doc *where;
   if (workspace_find(r->name, d, &where)) return true;
+  if (workspace_includer_import(d, r->name, NULL)) return true; // (import A / using A: x in an includer)
   Module *m;
   if (index_resolve(d, r->start, NULL, r->name, &m)) return true;
+  if (workspace_macro_may_define(r->name, d)) return true; // (@compound H2O: molH₂O, maybe)
   return false;
 }
 
@@ -111,32 +113,42 @@ static void undefined_names(Doc *d, Json *out) {
 
 typedef struct {
   int min[64], max[64]; // positional arguments each method takes (max -1: any)
-  char kws[64][16][64]; // its keyword arguments
+  char **kws[64];       // its keyword arguments (the defs')
   int nkw[64];
   bool kw_any[64];      // kw...
   int n;
   bool foreign;         // a method of another module's function (Base.f(...) = ...): not all known
+  char module[512];     // the function's module (a function of the same name elsewhere is another)
 } Arity;
 
 static void method_arity(Doc *d, const Def *df, void *ud) {
   Arity *ar = ud;
+  char mod[512];
+  workspace_def_module(d, df, mod, sizeof mod);
+  if (!df->qual && strcmp(mod, ar->module) != 0) return; // (another module's function)
   if (df->qual || df->in_macro) ar->foreign = true;
-  if (df->kind != SYM_FUNC || ar->n >= 64) return;
-  Params p;
-  parse_params(df->sig ? df->sig : "", &p);
+  if (df->kind == SYM_STRUCT) { // its default constructor (unless it has others: not known here)
+    if (df->ctor_unknown) ar->foreign = true;
+    else if (ar->n < 64) {
+      int k = ar->n++;
+      ar->min[k] = ar->max[k] = df->nfields;
+      ar->nkw[k] = 0;
+      ar->kw_any[k] = false;
+    }
+    return;
+  }
+  if (df->kind == SYM_VAR || df->kind == SYM_CONST || df->kind == SYM_ABSTRACT) ar->foreign = true; // (f = x -> ...)
+  if (df->kind != SYM_FUNC || df->no_method) return;
+  if (ar->n >= 64) {
+    ar->foreign = true;
+    return;
+  }
   int k = ar->n++;
-  ar->min[k] = 0;
-  ar->max[k] = p.n;
-  for (int i = 0; i < p.n; i++) {
-    if (p.vararg[i]) ar->max[k] = -1;
-    else if (!p.has_default[i]) ar->min[k]++;
-  }
-  ar->nkw[k] = 0;
-  ar->kw_any[k] = false;
-  for (int i = p.n; i < p.n + p.nkw; i++) {
-    if (p.vararg[i]) ar->kw_any[k] = true;
-    else if (ar->nkw[k] < 16) snprintf(ar->kws[k][ar->nkw[k]++], 64, "%s", p.names[i]);
-  }
+  ar->min[k] = df->nreq;
+  ar->max[k] = df->npos;
+  ar->kws[k] = df->kws;
+  ar->nkw[k] = df->nkws;
+  ar->kw_any[k] = df->kw_any;
 }
 
 static void call_arity(Doc *d, Json *out) {
@@ -144,18 +156,23 @@ static void call_arity(Doc *d, Json *out) {
   TSTree *t = doc_tree(d);
   if (!t) return;
   TSNode root = ts_tree_root_node(t);
-  Map cache = {0}; // name -> Arity* (or (void*)1: not checkable)
+  Map cache = {0}; // module + name -> Arity*
   for (int i = 0; i < a->nrefs; i++) {
     const Ref *r = &a->refs[i];
     if (!r->call || r->qual || r->in_macro) continue;
     Doc *where;
     const Def *df = find_def(d, r->name, r->start, &where);
-    if (!df || df->kind != SYM_FUNC || !scope_is_global(where->an, df->scope)) continue;
-    Arity *ar = map_get(&cache, r->name);
+    if (!df || (df->kind != SYM_FUNC && df->kind != SYM_STRUCT) || df->qual || !scope_is_global(where->an, df->scope))
+      continue;
+    char mod[512], key[800];
+    workspace_def_module(where, df, mod, sizeof mod);
+    snprintf(key, sizeof key, "%s\t%s", mod, r->name);
+    Arity *ar = map_get(&cache, key);
     if (!ar) {
       ar = calloc(1, sizeof *ar);
+      snprintf(ar->module, sizeof ar->module, "%s", mod);
       workspace_foreach_def(r->name, d, method_arity, ar);
-      map_put(&cache, r->name, ar);
+      map_put(&cache, key, ar);
     }
     if (ar->foreign || ar->n == 0) continue;
     // the call's arguments
@@ -166,7 +183,7 @@ static void call_arity(Doc *d, Json *out) {
     if (!is(args, "argument_list")) continue;
     int npos = 0;
     bool splat = false, kw = false, do_block = false;
-    char kws[16][64];
+    char kws[64][64];
     int nkws = 0;
     for (uint32_t k = 0; k < ts_node_child_count(args); k++) {
       TSNode c = ts_node_child(args, k);
@@ -178,7 +195,9 @@ static void call_arity(Doc *d, Json *out) {
       if (is(c, "splat_expression")) splat = true;
       else if (is(c, "assignment") || (kw && is(c, "identifier"))) {
         TSNode nm = is(c, "assignment") ? ts_node_named_child(c, 0) : c;
-        if (is(nm, "identifier") && nkws < 16) node_text(d, nm, kws[nkws++], 64);
+        if (!is(nm, "identifier")) splat = true; // (f(; :a => 1) and the like)
+        else if (nkws < 64) node_text(d, nm, kws[nkws++], 64);
+        else splat = true; // (too many to check)
       } else if (kw) {
         splat = true; // (f(; kwargs...) and the like)
       } else {

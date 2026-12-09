@@ -2,6 +2,7 @@
 [name ...]); JLS_TEST_LOG=dir keeps each session's log. Package indexes go to the usual cache
 (~/.cache/jls): the first run builds Base's, Core's and LinearAlgebra's (a few seconds)."""
 
+import json
 import os
 import shutil
 import sys
@@ -132,6 +133,161 @@ end
     eq(d, [], "diagnostics in clean code")
 
 
+CONSTRUCTS = r"""
+module C
+using Test
+function f1(r, s, io, v, c)
+    if (m = match(r, s)) !== nothing
+        println(m)
+    end
+    while (line = readline(io)) != ""
+        println(line)
+    end
+    h = (g = sum(v); g[1])
+    c || (msg = string(1); println(msg))
+    for (d, _, files) in walkdir(s), ff in files
+        println(d, ff)
+    end
+    for k in 1:3
+        global total += k
+    end
+    @test 1 ≈ 1.05 atol = 0.1
+    @test v ≈ v rtol=1e-3
+    @info "progress" step = 3
+    @warn "w" maxlog = 1
+    @label top
+    @isdefined(zz) || @goto top
+    n = @ccall strlen(s::Cstring)::Csize_t
+    @. v = v + 1
+    i = 0
+    for outer i in 1:3
+    end
+    l = L"a %$(h) $n"
+    return h + i + length(l)
+end
+@enum Color red green
+@deprecate oldf(x) f1(x, x, x, x, x)
+const NT = @NamedTuple begin
+    a::Int
+end
+const NT2 = @NamedTuple{a::Int, b}
+const AA{T} = Vector{T}
+abstract type A{T} <: AbstractVector{T} end
+x ⊗ y = x * y
+g2(@nospecialize(x)) = x
+struct P
+    x
+    y
+end
+P(x) = P(x, 0)
+p = P(1, 2)
+w = (1 + 2)p.x
+u = [0.01, 2]p.y
+col(c::Color) = c == red ? green : red
+function longsig(aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, ccccccccccccccccccccccccccccccc, dddddddddd)
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa + bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb + ccccccccccccccccccccccccccccccc + dddddddddd
+end
+longsig(1, 2, 3, 4)
+chars(a, o = '(', q = '"', b = 1) = a
+chars(1, ')', '"', 2)
+vararg(x, ys::Vararg{Int}) = x
+vararg(1, 2, 3)
+function nomethod end
+nomethod(x, y) = x + y
+nomethod(1, 2)
+kws(; k1 = 1, k2 = 2, k3 = 3, k4 = 4, k5 = 5, k6 = 6, k7 = 7, k8 = 8, k9 = 9, k10 = 10, k11 = 11, k12 = 12, k13 = 13, k14 = 14, k15 = 15, k16 = 16, k17 = 17) = k1
+kws(k17 = 1)
+module Inner
+two(a, b) = a + b
+end
+two(a) = a
+two(1)
+undefined_marker
+end
+"""
+
+
+@test
+def no_false_positives_constructs(c):
+    p = tmp("constructs.jl", CONSTRUCTS)
+    c.open(p)
+    d = settle(c, p)
+    eq([(x.get("code"), x["message"]) for x in d], [("undefined", "`undefined_marker` is not defined")], "only the marker")
+
+
+@test
+def includer_imports(c):
+    tmp("inc_main.jl", 'module IM\nimport TOML\nusing Dates: Day as D\nimport Statistics\ninclude("inc_sub.jl")\nend\n')
+    p = tmp("inc_sub.jl", 'f(s) = (TOML.parse(s), D(1), Statistics.mean([1.0]), undefined_marker)\n')
+    c.open(os.path.join(TMP, "inc_main.jl"))
+    c.open(p)
+    d = settle(c, p)
+    eq([x["message"] for x in d], ["`undefined_marker` is not defined"], "names the includer imports")
+
+
+@test
+def static_index_methods(c):
+    root = os.path.join(TMP, "dev")
+    os.makedirs(os.path.join(root, "Foo", "src"), exist_ok=True)
+    os.makedirs(os.path.join(root, "app"), exist_ok=True)
+    uuid = "7c1d2f3e-1111-4222-8333-944455556666"
+    with open(os.path.join(root, "Foo", "Project.toml"), "w") as f:
+        f.write(f'name = "Foo"\nuuid = "{uuid}"\nversion = "0.1.0"\n')
+    with open(os.path.join(root, "Foo", "src", "Foo.jl"), "w") as f:
+        f.write('module Foo\nexport bar, Baz\nbar(x::Int) = x\nbar(x::String) = x\nstruct Baz end\nend\n')
+    with open(os.path.join(root, "app", "Project.toml"), "w") as f:
+        f.write(f'[deps]\nFoo = "{uuid}"\n')
+    with open(os.path.join(root, "app", "Manifest.toml"), "w") as f:
+        f.write(f'julia_version = "1.11.9"\nmanifest_format = "2.0"\nproject_hash = "x"\n\n'
+                f'[[deps.Foo]]\npath = "../Foo"\nuuid = "{uuid}"\nversion = "0.1.0"\n')
+    p = os.path.join(root, "app", "main.jl")
+    with open(p, "w") as f:
+        f.write("using Foo\ny = bar(1)\nz = Baz()\nundefined_marker\n")
+    c.open(p)
+    d = settle(c, p, timeout=90)
+    eq([x["message"] for x in d], ["`undefined_marker` is not defined"], "a multi-method export (indexed statically)")
+
+
+@test
+def juxtaposition_syntax(c):
+    p = tmp("juxt.jl", 'x = [0.01, 2]u"m"\nw = (1+2)x\nv = sin(x)x\ny = Float64.(x)u"m"\nz = (x)⋅(w)\nr = 1 : 10\n')
+    c.open(p)
+    d = c.diagnostics(p, 0.5)
+    eq([x for x in d if x.get("code") is None or "syntax" in x["message"]], [], "valid juxtapositions")
+
+
+def raw_response(c, i, timeout=10):
+    end = time.time() + timeout
+    while i not in c.responses and time.time() < end:
+        try:
+            c._pump(0.2)
+        except Exception:
+            pass
+    return c.responses.pop(i)
+
+
+@test
+def protocol_errors(c):
+    r = raw_response(c, c.send_request("textDocument/nothingLikeThis", {"textDocument": {"uri": uri(MAIN)}}))
+    eq(r.get("error", {}).get("code"), -32601, "unknown method")
+    r = raw_response(c, c.send_request("workspace/nothing", {}))
+    eq(r.get("error", {}).get("code"), -32601, "unknown method")
+    import subprocess
+    from lsp import RLS
+    proc = subprocess.Popen([RLS], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "textDocument/hover", "params": {}}).encode()
+    proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    proc.stdin.flush()
+    header = b""
+    while not header.endswith(b"\r\n\r\n"):
+        header += proc.stdout.read(1)
+    n = int(header.split(b"Content-Length:")[1].split(b"\r\n")[0])
+    m = json.loads(proc.stdout.read(n))
+    proc.stdin.close()
+    proc.wait(5)
+    eq(m.get("error", {}).get("code"), -32002, "before initialize")
+
+
 # ---------------------------------------------------------------------------------------------
 # hover, definition, references, rename
 
@@ -172,6 +328,22 @@ def references_and_rename(c):
     e = c.request("textDocument/rename", c.at(MAIN, 33, 5, newName="total_area"))
     edits = e["changes"][uri(MAIN)]
     eq(sorted(x["range"]["start"]["line"] for x in edits), [33, 36, 38], "acc's uses")
+
+
+@test
+def rename_keyword_shorthand(c):
+    p = tmp("rn.jl", "g(x; scale = 1) = x * scale\nfunction f(scale)\n    a = g(1; scale)\n    b = (; scale)\n"
+                     "    return a + b.scale + scale\nend\nfunction h(nt)\n    (; scale) = nt\n    scale\nend\n")
+    c.open(p)
+    c.drain(0.3)
+    e = c.request("textDocument/rename", c.at(p, 1, 11, newName="s"))
+    texts = sorted((x["range"]["start"]["line"], x["newText"]) for x in e["changes"][uri(p)])
+    eq(texts, [(1, "s"), (2, "scale = s"), (3, "scale = s"), (4, "s")], "keyword shorthands keep their keyword")
+    try:
+        c.request("textDocument/rename", c.at(p, 8, 4, newName="s"))
+        ok(False, "renaming a destructured field's variable is refused")
+    except Exception as ex:
+        ok("destructured" in str(ex), f"why: {ex}")
 
 
 @test
@@ -328,13 +500,34 @@ def code_actions(c):
     eq(r[0]["title"], "Rename to `_y`", "rename unused")
 
 
+def format_doc(c, p):
+    try:
+        return c.request("textDocument/formatting", {"textDocument": {"uri": uri(p)},
+                                                     "options": {"tabSize": 4, "insertSpaces": True}}, timeout=90)
+    except Exception as e:
+        if "isn't installed" in str(e):
+            print("     (JuliaFormatter isn't installed: formatting not checked)")
+            return None
+        raise
+
+
 @test
 def formatting(c):
     p = tmp("fmt.jl", "f(x,y)=x+  y\nfunction g( a )\na\nend\n")
     c.open(p)
-    r = c.request("textDocument/formatting", {"textDocument": {"uri": uri(p)},
-                                              "options": {"tabSize": 4, "insertSpaces": True}}, timeout=90)
-    eq(r[0]["newText"], "f(x, y) = x + y\nfunction g(a)\n    a\nend\n", "formatted")
+    r = format_doc(c, p)
+    if r is not None:
+        eq(r[0]["newText"], "f(x, y) = x + y\nfunction g(a)\n    a\nend\n", "formatted")
+
+
+@test
+def formatting_chunks(c):
+    p = tmp("fmt.jmd", "# Title\n\nprose  x=1\n\n```julia\nf(x,y)=x+  y\n```\n\nMore  prose\n\n```julia\ng( a )=a\n```\n")
+    c.open(p)
+    r = format_doc(c, p)
+    if r is not None:
+        eq(sorted((x["range"]["start"]["line"], x["newText"]) for x in r),
+           [(5, "f(x, y) = x + y\n"), (11, "g(a) = a\n")], "every chunk, no prose")
 
 
 @test

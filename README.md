@@ -32,12 +32,14 @@ and, when you format, to run JuliaFormatter.
 
 ## Packages
 
-Each module's index is built by `julia/index.jl` and cached in `~/.cache/jls/v<julia>/`, keyed
+Each module's index is built by `julia/index.jl` and cached in `~/.cache/jls/v<julia>/` (`$XDG_CACHE_HOME/jls/v<julia>/`
+when it's set), keyed
 by version (the manifest's git-tree-sha1; a `dev`ed package by its files' modification time).
 The indexer loads the package to read its names, docstrings and methods. It never precompiles:
 with `--compiled-modules=existing` and `JULIA_PKG_PRECOMPILE_AUTO=0`, a package that isn't
 precompiled is read statically from its source by jls instead. A package that isn't installed is
-skipped (run `Pkg.instantiate()`), and undefined-name warnings stay off for files using it.
+skipped (run `Pkg.instantiate()`: it's tried again when the environment's manifest changes), and
+undefined-name warnings stay off for files using it.
 
 The environment of a file is the nearest `Project.toml` (or `JULIA_PROJECT`), else the default
 `@v1.x` environment; standard libraries are always available.

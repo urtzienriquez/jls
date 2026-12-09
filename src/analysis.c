@@ -18,6 +18,7 @@ typedef struct {
   TSNode pending_doc; // a docstring for the next definition
   bool doc_used;
   int macro_depth; // inside macro calls that may treat code their own way
+  int kwdef_depth; // inside @kwdef (a struct's constructors: not only the default one)
   Map last;  // name -> its latest def + 1 (during the walk)
   int *prev; // each def: the previous def of its name (-1: none)
   int cprev;
@@ -219,6 +220,12 @@ static void bind_pattern(Walk *w, TSNode p, TSNode full, int scope, SymKind kind
     bind_pattern(w, named(p, 0), full, scope, kind, NULL, use_binding);
   } else if (is(p, "assignment")) { // (a parameter's default; a let binding)
     bind_pattern(w, named(p, 0), full, scope, kind, NULL, use_binding);
+  } else if (is(p, "macrocall_expression")) { // f(@nospecialize(x)), f(Base.@nospecialize x)
+    for (uint32_t i = 0; i < nnamed(p); i++) {
+      TSNode c = named(p, i);
+      if (is(c, "argument_list") || is(c, "macro_argument_list"))
+        for (uint32_t k = 0; k < nnamed(c); k++) bind_pattern(w, named(c, k), full, scope, kind, type, use_binding);
+    }
   } else {
     walk(w, p, scope); // (x.a = ..., x[i] = ...: uses)
   }
@@ -296,7 +303,7 @@ static char *params_text(const Doc *d, TSNode params) {
     if (is(c, "line_comment") || is(c, "block_comment")) continue;
     if (!first) str_cat(&b, ", ");
     first = false;
-    char *t = text_of(d, c, 80);
+    char *t = text_of(d, c, SIZE_MAX); // (whole: hovers and signature help show it)
     // "y=2" -> "y = 2"
     char *eq = strstr(t, "=");
     if (is(c, "assignment") && eq && eq > t && eq[-1] != ' ' && eq[-1] != '=' && eq[1] != '=') {
@@ -310,6 +317,48 @@ static char *params_text(const Doc *d, TSNode params) {
   }
   if (!b.s) str_cat(&b, "");
   return str_take(&b);
+}
+
+// x::Vararg, x::Vararg{T}, ::Vararg{T, N}: any number of arguments
+static bool is_vararg_type(const Doc *d, TSNode t) {
+  if (is(t, "parametrized_type_expression")) t = named(t, 0);
+  char buf[16];
+  return is(t, "identifier") && !strcmp(node_text(d, t, buf, sizeof buf), "Vararg");
+}
+
+// the arguments a method takes, from its argument list
+static void method_arity(const Doc *d, Def *df, TSNode params) {
+  bool kw = false;
+  uint32_t n = ts_node_is_null(params) ? 0 : ts_node_child_count(params);
+  for (uint32_t i = 0; i < n; i++) {
+    TSNode c = ts_node_child(params, i);
+    if (!ts_node_is_named(c)) {
+      if (!strcmp(ts_node_type(c), ";")) kw = true;
+      continue;
+    }
+    if (is(c, "line_comment") || is(c, "block_comment")) continue;
+    bool has_default = is(c, "assignment");
+    TSNode p = has_default ? named(c, 0) : c;
+    bool splat = is(p, "splat_expression");
+    if (!splat && is(p, "typed_expression")) splat = is_vararg_type(d, named(p, nnamed(p) - 1));
+    if (!splat && is(p, "unary_typed_expression")) splat = is_vararg_type(d, named(p, nnamed(p) - 1));
+    if (kw) {
+      if (splat) {
+        df->kw_any = true;
+        continue;
+      }
+      if (is(p, "typed_expression")) p = named(p, 0);
+      if (!is(p, "identifier")) continue;
+      char name[256];
+      df->kws = xrealloc(df->kws, sizeof(char *) * (size_t)(df->nkws + 1));
+      df->kws[df->nkws++] = strdup(node_text(d, p, name, sizeof name));
+    } else if (splat) {
+      df->npos = -1;
+    } else {
+      if (df->npos >= 0) df->npos++;
+      if (!has_default) df->nreq++;
+    }
+  }
 }
 
 static void bind_typevars(Walk *w, TSNode t, int scope) {
@@ -360,6 +409,8 @@ static void walk_function(Walk *w, TSNode n, TSNode sig, TSNode body, int scope,
     def = add_def(w, full, is_macro ? SYM_MACRO : SYM_FUNC, p.name, n, s);
     Def *df = &w->a->defs[def];
     df->sig = params_text(w->d, p.params);
+    if (ts_node_is_null(p.params) && !p.functor) df->no_method = true; // (function f end)
+    else method_arity(w->d, df, p.params);
     if (p.qual[0]) df->qual = strdup(p.qual);
     if (!ts_node_is_null(p.ret)) df->type = text_of(w->d, p.ret, 80);
     if (p.qual[0]) { // Base.show(...): uses Base
@@ -432,6 +483,7 @@ static void walk_struct(Walk *w, TSNode n, int scope) {
   int ss = add_scope(w, n, scope, SC_STRUCT, def);
   if (!ts_node_is_null(curly)) bind_typevars(w, curly, ss);
   if (!ts_node_is_null(super)) walk(w, super, ss);
+  int first = w->a->ndefs;
   // fields; inner constructors (methods named like the struct, in the enclosing scope)
   for (uint32_t i = 0; i < nnamed(body); i++) {
     TSNode c = named(body, i);
@@ -467,6 +519,13 @@ static void walk_struct(Walk *w, TSNode n, int scope) {
       walk(w, c, ss); // (function definitions, macro calls, comments)
     }
   }
+  // inner constructors replace the default one; macros may add others
+  if (def >= 0) {
+    Def *sd = &w->a->defs[def];
+    sd->ctor_unknown = w->kwdef_depth > 0 || w->macro_depth > 0;
+    for (int i = first; i < w->a->ndefs; i++)
+      if (w->a->defs[i].kind == SYM_FUNC && w->a->defs[i].scope == ss) sd->ctor_unknown = true;
+  }
 }
 
 static void walk_abstract(Walk *w, TSNode n, int scope) {
@@ -478,13 +537,14 @@ static void walk_abstract(Walk *w, TSNode n, int scope) {
   if (ts_node_is_null(nm)) return;
   char name[256];
   int def = add_def(w, node_text(w->d, nm, name, sizeof name), SYM_ABSTRACT, nm, n, scope);
+  int ss = scope;
+  if (!ts_node_is_null(curly)) { // (abstract type A{T} <: B{T}: T in the supertype too)
+    ss = add_scope(w, n, scope, SC_STRUCT, def);
+    bind_typevars(w, curly, ss);
+  }
   if (!ts_node_is_null(super)) {
     w->a->defs[def].type = text_of(w->d, super, 120);
-    walk(w, super, scope);
-  }
-  if (!ts_node_is_null(curly)) {
-    int ss = add_scope(w, n, scope, SC_STRUCT, def);
-    bind_typevars(w, curly, ss);
+    walk(w, super, ss);
   }
 }
 
@@ -660,6 +720,94 @@ static void walk_field(Walk *w, TSNode n, int scope, bool call) {
   }
 }
 
+// @NamedTuple{a::Int, b} / @NamedTuple begin a::Int end: field names (not variables) and types
+static void walk_field_types(Walk *w, TSNode n, int scope) {
+  if (is(n, "identifier") || is(n, "line_comment") || is(n, "block_comment")) return;
+  if (is(n, "typed_expression")) {
+    for (uint32_t i = 1; i < nnamed(n); i++) walk(w, named(n, i), scope);
+  } else if (is(n, "curly_expression") || is(n, "compound_statement") || is(n, "block") ||
+             is(n, "macro_argument_list") || is(n, "tuple_expression") || is(n, "argument_list")) {
+    for (uint32_t i = 0; i < nnamed(n); i++) walk_field_types(w, named(n, i), scope);
+  } else {
+    walk(w, n, scope);
+  }
+}
+
+// @ccall f(x::Cint)::Cint: f is the C function's name, not a Julia one
+static void walk_ccall(Walk *w, TSNode n, int scope) {
+  if (is(n, "typed_expression")) {
+    walk_ccall(w, named(n, 0), scope);
+    for (uint32_t i = 1; i < nnamed(n); i++) walk(w, named(n, i), scope);
+  } else if (is(n, "call_expression")) {
+    TSNode f = named(n, 0);
+    if (is(f, "field_expression")) walk(w, named(f, 0), scope); // (lib.f: the library is a value)
+    else if (!is(f, "identifier")) walk(w, f, scope);            // ($fptr(...))
+    for (uint32_t i = 1; i < nnamed(n); i++) walk(w, named(n, i), scope);
+  } else if (is(n, "assignment")) { // (gc_safe = true)
+    walk(w, named(n, nnamed(n) - 1), scope);
+  } else {
+    walk(w, n, scope);
+  }
+}
+
+// @enum T a b = 2 / @enum T::UInt8 begin a; b end: the values
+static void enum_values(Walk *w, TSNode c, int scope) {
+  char name[256];
+  if (is(c, "identifier")) {
+    add_def(w, node_text(w->d, c, name, sizeof name), SYM_CONST, c, c, scope);
+  } else if (is(c, "assignment")) {
+    TSNode l = named(c, 0);
+    if (is(l, "identifier")) add_def(w, node_text(w->d, l, name, sizeof name), SYM_CONST, l, c, scope);
+    walk(w, named(c, nnamed(c) - 1), scope);
+  } else if (is(c, "compound_statement") || is(c, "block")) {
+    for (uint32_t i = 0; i < nnamed(c); i++) enum_values(w, named(c, i), scope);
+  } else {
+    walk(w, c, scope);
+  }
+}
+
+// an unknown macro call's arguments that are names (names it may define: @compound H2O)
+static void macro_names(Walk *w, TSNode args) {
+  for (uint32_t i = 0; i < nnamed(args); i++) {
+    TSNode n = named(args, i);
+    char name[256];
+    if (!is(n, "identifier") || strlen(node_text(w->d, n, name, sizeof name)) < 2) continue;
+    Analysis *a = w->a;
+    GROW(a->macro_args, a->nmacro_args, a->cmacro_args);
+    a->macro_args[a->nmacro_args++] = strdup(name);
+  }
+}
+
+// a known macro's arguments: `name = value` after the first argument (anywhere, in a logging or
+// test macro) is a keyword argument (@test a ≈ b atol = 1e-3, @info "msg" step = 3), not a binding
+static void walk_macro_args(Walk *w, TSNode args, int scope, bool kw_first, bool kw_later) {
+  uint32_t k = nnamed(args);
+  int pos = 0;
+  for (uint32_t i = 0; i < k; i++) {
+    TSNode c = named(args, i);
+    if (is(c, "line_comment") || is(c, "block_comment")) continue;
+    if (is(c, "assignment") && is(named(c, 0), "identifier") && (pos ? kw_later : kw_first)) {
+      for (uint32_t j = 1; j < nnamed(c); j++)
+        if (!is(named(c, j), "operator")) walk(w, named(c, j), scope);
+    } else if (is(c, "string_literal") && i + 1 < k && documentable(named(args, i + 1)) && scope_is_global(w->a, scope)) {
+      walk(w, c, scope); // (a docstring: @kwdef "doc" struct ...)
+      w->pending_doc = c;
+      w->doc_used = false;
+      walk(w, named(args, ++i), scope);
+      w->pending_doc = (TSNode){0};
+    } else {
+      walk(w, c, scope);
+    }
+    pos++;
+  }
+}
+
+static bool in_list(const char *name, const char *const *list) {
+  for (int i = 0; list[i]; i++)
+    if (!strcmp(name, list[i])) return true;
+  return false;
+}
+
 static void walk_macrocall(Walk *w, TSNode n, int scope) {
   TSNode head = named(n, 0);
   char name[256] = "";
@@ -670,6 +818,7 @@ static void walk_macrocall(Walk *w, TSNode n, int scope) {
     if (!ts_node_is_null(id)) {
       char nm[250];
       snprintf(name, sizeof name, "@%s", node_text(w->d, id, nm, sizeof nm));
+      if (!strcmp(name, "@.")) snprintf(name, sizeof name, "@__dot__"); // (its real name)
       if (is(head, "field_expression")) {
         char qual[256];
         node_text(w->d, named(head, 0), qual, sizeof qual);
@@ -682,7 +831,49 @@ static void walk_macrocall(Walk *w, TSNode n, int scope) {
   }
   TSNode args = (TSNode){0};
   for (uint32_t i = 0; i < nnamed(n); i++)
-    if (is(named(n, i), "macro_argument_list") || is(named(n, i), "argument_list")) args = named(n, i);
+    if (is(named(n, i), "macro_argument_list") || is(named(n, i), "argument_list") || is(named(n, i), "curly_expression"))
+      args = named(n, i);
+  // macros whose arguments aren't (all) code: jump targets, names, C functions, field names
+  if (!strcmp(name, "@label") || !strcmp(name, "@goto") || !strcmp(name, "@isdefined")) return;
+  if (!strcmp(name, "@NamedTuple") || !strcmp(name, "@Kwargs")) return walk_field_types(w, args, scope);
+  if (!strcmp(name, "@ccall")) {
+    for (uint32_t i = 0; i < nnamed(args); i++) walk_ccall(w, named(args, i), scope);
+    return;
+  }
+  if (!strcmp(name, "@enum") && nnamed(args) >= 1) { // the type and its values: globals
+    TSNode t = named(args, 0), id = is(t, "typed_expression") ? named(t, 0) : t;
+    if (is(t, "typed_expression")) walk(w, named(t, 1), scope);
+    if (is(id, "identifier")) {
+      char tn[256];
+      int i = add_def(w, node_text(w->d, id, tn, sizeof tn), SYM_STRUCT, id, n, scope);
+      w->a->defs[i].ctor_unknown = true; // (T(1): an integer to the enum)
+    }
+    for (uint32_t i = 1; i < nnamed(args); i++) enum_values(w, named(args, i), scope);
+    return;
+  }
+  if (!strcmp(name, "@deprecate") && nnamed(args) >= 1) { // @deprecate old(x) new(x): defines old
+    TSNode old = named(args, 0), f = is(old, "call_expression") ? named(old, 0) : old;
+    if (is(f, "identifier")) {
+      char fn[256];
+      int i = add_def(w, node_text(w->d, f, fn, sizeof fn), SYM_FUNC, f, n, scope);
+      w->a->defs[i].sig = params_text(w->d, is(old, "call_expression") ? named(old, 1) : (TSNode){0});
+      w->a->defs[i].in_macro = true; // (its methods: whatever new's are)
+    }
+    for (uint32_t i = 1; i < nnamed(args); i++) { // (new's arguments are old's parameters)
+      TSNode c = named(args, i), g = is(c, "call_expression") ? named(c, 0) : c;
+      if (is(g, "identifier")) add_ref(w, g, scope, is(c, "call_expression"));
+      else if (is(g, "field_expression")) walk_field(w, g, scope, is(c, "call_expression"));
+    }
+    return;
+  }
+  if (!strcmp(name, "@.") || !strcmp(name, "@__dot__")) { // @. x = y + z: x is updated, not bound
+    for (uint32_t i = 0; i < nnamed(args); i++) {
+      TSNode c = named(args, i);
+      if (is(c, "assignment")) walk_children(w, c, scope);
+      else walk(w, c, scope);
+    }
+    return;
+  }
   if (!strcmp(name, "@testset")) {
     TSNode s = named(args, 0);
     char t[256] = "";
@@ -720,12 +911,22 @@ static void walk_macrocall(Walk *w, TSNode n, int scope) {
       "@__DIR__", "@__FILE__", "@__LINE__", "@__MODULE__", "@r_str", "@raw_str", "@b_str", "@big_str",
       "@md_str", "@html_str", "@text_str", "@cmd", "@isdefined", "@nloops", "@macroexpand", "@profile",
       "@preserve", "@ccall", "@cfunction", "@NamedTuple", "@Kwargs", "@something", "@coalesce", NULL};
-  bool transparent = !name[0];
-  for (int i = 0; !transparent && plain[i]; i++)
-    if (!strcmp(name, plain[i])) transparent = true;
+  // (their name = value arguments are keyword ones, the first one too; the timing macros' last
+  // argument is code: @time "label" x = f())
+  static const char *const kw_macros[] = {
+      "@test", "@test_broken", "@test_skip", "@test_throws", "@test_logs", "@test_warn", "@test_nowarn",
+      "@test_deprecated", "@inferred", "@info", "@warn", "@error", "@debug", "@logmsg", NULL};
+  static const char *const timing[] = {"@time", "@timed", "@timev", "@elapsed", "@allocated", "@allocations",
+                                       "@showtime", NULL};
+  bool transparent = !name[0] || in_list(name, plain);
+  if (!transparent && name[0] && scope_is_global(w->a, scope)) macro_names(w, args);
   if (!transparent) w->macro_depth++;
+  bool kwdef = !strcmp(name, "@kwdef");
+  if (kwdef) w->kwdef_depth++;
   if (is(args, "argument_list")) walk_args(w, args, scope);
+  else if (transparent && !in_list(name, timing)) walk_macro_args(w, args, scope, in_list(name, kw_macros), true);
   else walk_block(w, args, scope);
+  if (kwdef) w->kwdef_depth--;
   if (!transparent) w->macro_depth--;
 }
 
@@ -747,6 +948,43 @@ static void walk_assignment(Walk *w, TSNode n, int scope, SymKind kind) {
     walk_children(w, n, scope);
     return;
   }
+  // x ⊗ y = ...: a method of the operator
+  if (is(lhs, "binary_expression") && nnamed(lhs) == 3 && is(named(lhs, 1), "operator")) {
+    char opname[64];
+    node_text(w->d, named(lhs, 1), opname, sizeof opname);
+    if (!strcmp(opname, "&&") || !strcmp(opname, "||")) { // c && x = 1: c && (x = 1)
+      walk(w, named(lhs, 0), scope);
+      walk(w, rhs, scope);
+      bind_pattern(w, named(lhs, 2), n, scope, kind, NULL, kind != SYM_CONST);
+      return;
+    }
+    if (opname[0] != '.' && strcmp(opname, "<:") && strcmp(opname, ">:") && strcmp(opname, "->")) {
+      int def = add_def(w, opname, SYM_FUNC, named(lhs, 1), n, scope);
+      TSNode l = named(lhs, 0), r = named(lhs, 2);
+      char *lt = text_of(w->d, l, SIZE_MAX), *rt = text_of(w->d, r, SIZE_MAX);
+      Str sig = {0};
+      str_fmt(&sig, "%s, %s", lt, rt);
+      free(lt);
+      free(rt);
+      w->a->defs[def].sig = str_take(&sig);
+      w->a->defs[def].nreq = w->a->defs[def].npos = 2;
+      int fs = add_scope(w, n, scope, SC_FUNCTION, def);
+      bind_pattern(w, l, l, fs, SYM_PARAM, NULL, false);
+      bind_pattern(w, r, r, fs, SYM_PARAM, NULL, false);
+      walk(w, rhs, fs);
+      return;
+    }
+  }
+  // const A{T} = Vector{T}: an alias, with its type variables
+  if (is(lhs, "parametrized_type_expression") && is(named(lhs, 0), "identifier")) {
+    char an[256];
+    TSNode id = named(lhs, 0);
+    int def = add_def(w, node_text(w->d, id, an, sizeof an), kind, id, n, scope);
+    int ts = add_scope(w, n, scope, SC_STRUCT, def);
+    bind_typevars(w, named(lhs, 1), ts);
+    walk(w, rhs, ts);
+    return;
+  }
   // x .= ...: an update, not a binding
   TSNode op = named(n, 1);
   char o[8] = "";
@@ -763,10 +1001,52 @@ static void walk_assignment(Walk *w, TSNode n, int scope, SymKind kind) {
 }
 
 static void walk_for_bindings(Walk *w, TSNode n, int outer, int inner) {
-  // for_binding: pattern, (in | = | ∈), iterable
+  // for_binding: [outer] pattern, (in | = | ∈), iterable
   TSNode pat = named(n, 0), iter = named(n, nnamed(n) - 1);
   walk(w, iter, outer);
+  for (uint32_t i = 0; i < ts_node_child_count(n); i++)
+    if (!strcmp(ts_node_type(ts_node_child(n, i)), "outer")) { // for outer i: the enclosing i
+      walk(w, pat, inner);
+      return;
+    }
   bind_pattern(w, pat, n, inner, SYM_FOR, NULL, false);
+}
+
+// L"... $(a) $b": the macro may interpolate (LaTeXStrings does): names after a $ count as uses
+// (never as undefined: r"a$" isn't interpolation)
+static void prefixed_interpolations(Walk *w, TSNode n, int scope) {
+  uint32_t s = ts_node_start_byte(n), e = ts_node_end_byte(n);
+  const char *c = w->d->code;
+  for (uint32_t i = s; i < e; i++) {
+    if (c[i] != '$' || (i > s && c[i - 1] == '\\')) continue;
+    uint32_t from = i + 1, to = from;
+    if (from < e && c[from] == '(') { // $(expr): its names
+      int depth = 0;
+      for (to = from; to < e; to++) {
+        if (c[to] == '(') depth++;
+        else if (c[to] == ')' && --depth == 0) break;
+      }
+    } else {
+      while (to < e && is_ident_char((unsigned char)c[to]) && c[to] != '!') to++;
+    }
+    for (uint32_t k = from; k < to;) {
+      unsigned char ch = (unsigned char)c[k];
+      if (!is_ident_char(ch) || isdigit(ch) || ch == '!' || (k > from && c[k - 1] == '.')) {
+        k++;
+        continue;
+      }
+      uint32_t b = k;
+      while (k < to && is_ident_char((unsigned char)c[k])) k++;
+      char name[256];
+      size_t len = k - b < sizeof name - 1 ? k - b : sizeof name - 1;
+      memcpy(name, c + b, len);
+      name[len] = 0;
+      Analysis *a = w->a;
+      GROW(a->refs, a->nrefs, a->crefs);
+      a->refs[a->nrefs++] = (Ref){strdup(name), b, k, scope, false, true, NULL};
+    }
+    i = to > i ? to - 1 : i;
+  }
 }
 
 static void walk(Walk *w, TSNode n, int scope) {
@@ -808,18 +1088,24 @@ static void walk(Walk *w, TSNode n, int scope) {
     int target = global ? module_scope_of(w->a, scope) : scope;
     for (uint32_t i = 0; i < nnamed(n); i++) {
       TSNode c = named(n, i);
-      TSNode pat = is(c, "assignment") ? named(c, 0) : c;
-      if (is(c, "assignment")) walk(w, named(c, nnamed(c) - 1), scope);
+      bool update = is(c, "compound_assignment_expression"); // (global total += i)
+      TSNode pat = is(c, "assignment") || update ? named(c, 0) : c;
+      if (is(c, "assignment") || update) walk(w, named(c, nnamed(c) - 1), scope); // (here, not in the module)
       int before = w->a->ndefs;
       bind_pattern(w, pat, c, target, SYM_VAR, NULL, false);
       if (global && !scope_is_global(w->a, scope))
         for (int k = before; k < w->a->ndefs; k++) w->a->defs[k].global_decl = true;
+      if (update) walk(w, pat, scope); // (and a use of it)
     }
   } else if (!strcmp(t, "for_statement") || !strcmp(t, "while_statement")) {
     int ls = add_scope(w, n, scope, SC_LOOP, -1);
+    bool first = true;
     for (uint32_t i = 0; i < nnamed(n); i++) {
       TSNode c = named(n, i);
-      if (is(c, "for_binding")) walk_for_bindings(w, c, scope, ls);
+      if (is(c, "for_binding")) { // (for a in A, b in a: the later ranges see the earlier variables)
+        walk_for_bindings(w, c, first ? scope : ls, ls);
+        first = false;
+      }
       else if (is(c, "block")) walk_block(w, c, ls);
       else walk(w, c, scope); // (a while's condition)
     }
@@ -914,8 +1200,8 @@ static void walk(Walk *w, TSNode n, int scope) {
     walk_field(w, n, scope, false);
   } else if (!strcmp(t, "macrocall_expression")) {
     walk_macrocall(w, n, scope);
-  } else if (!strcmp(t, "tuple_expression") || !strcmp(t, "parenthesized_expression")) {
-    walk_args(w, n, scope); // ((a = 1, b = 2): names, not assignments)
+  } else if (!strcmp(t, "tuple_expression")) {
+    walk_args(w, n, scope); // ((a = 1, b = 2), (; a = 1): names, not assignments)
   } else if (!strcmp(t, "try_statement")) {
     for (uint32_t i = 0; i < nnamed(n); i++) {
       TSNode c = named(n, i);
@@ -936,8 +1222,9 @@ static void walk(Walk *w, TSNode n, int scope) {
       TSNode c = named(n, i);
       if (is(c, "interpolation_expression")) walk_children(w, c, scope);
     }
-  } else if (!strcmp(t, "prefixed_string_literal") || !strcmp(t, "prefixed_command_literal") ||
-             !strcmp(t, "line_comment") || !strcmp(t, "block_comment") || !strcmp(t, "content") ||
+  } else if (!strcmp(t, "prefixed_string_literal") || !strcmp(t, "prefixed_command_literal")) {
+    prefixed_interpolations(w, n, scope);
+  } else if (!strcmp(t, "line_comment") || !strcmp(t, "block_comment") || !strcmp(t, "content") ||
              !strcmp(t, "escape_sequence") || !strcmp(t, "operator") || !strcmp(t, "macro_identifier")) {
     // nothing
   } else if (!strcmp(t, "string_literal") || !strcmp(t, "command_literal")) {
@@ -1027,6 +1314,8 @@ void analysis_free(Analysis *a) {
     free(df->qual);
     for (int k = 0; k < df->nfields; k++) free(df->fields[k]);
     free(df->fields);
+    for (int k = 0; k < df->nkws; k++) free(df->kws[k]);
+    free(df->kws);
   }
   for (int i = 0; i < a->nrefs; i++) {
     free(a->refs[i].name);
@@ -1046,6 +1335,8 @@ void analysis_free(Analysis *a) {
   for (int i = 0; i < a->nincludes; i++) free(a->includes[i].path);
   for (int i = 0; i < a->nexports; i++) free(a->exports[i]);
   for (int i = 0; i < a->ntests; i++) free(a->tests[i].name);
+  for (int i = 0; i < a->nmacro_args; i++) free(a->macro_args[i]);
+  free(a->macro_args);
   free(a->defs);
   free(a->scopes);
   free(a->refs);
