@@ -81,7 +81,7 @@ def lint(c):
     d = settle(c, MAIN)
     eq(codes(d), [(34, "unused"), (44, "arguments"), (45, "keyword"), (47, "undefined")], "diagnostics")
     unused = [x for x in d if x["code"] == "unused"][0]
-    eq(unused["severity"], 4, "unused is a hint")
+    eq(unused["severity"], 2, "unused is a faded warning (as clangd)")
     eq(unused.get("tags"), [1], "unused is greyed")
     ok("takes 3 arguments" in [x for x in d if x["code"] == "arguments"][0]["message"], "arity message")
 

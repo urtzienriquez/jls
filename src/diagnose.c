@@ -48,7 +48,8 @@ static void unused_locals(Doc *d, Json *out) {
     snprintf(msg, sizeof msg, "`%s` is assigned but never used", df->name);
     if (df->kind == SYM_PARAM) snprintf(msg, sizeof msg, "argument `%s` is never used", df->name);
     if (df->kind == SYM_FOR) snprintf(msg, sizeof msg, "loop variable `%s` is never used", df->name);
-    add_diag(out, d, df->start, df->end, 4, "unused", msg, true);
+    // (a warning, faded: as clangd's unused variables)
+    add_diag(out, d, df->start, df->end, 2, "unused", msg, true);
   }
   map_clear(&reported, NULL);
 }

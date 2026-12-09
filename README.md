@@ -18,7 +18,7 @@ and, when you format, to run JuliaFormatter.
   **highlights**, **rename**, **implementation** (a function's methods, an abstract type's
   subtypes), **call hierarchy**, **type hierarchy**.
 - **Diagnostics**: syntax errors, and linting:
-  - unused local variables (a greyed hint; `_name` to silence it);
+  - unused local variables (a faded warning, as clangd shows them; `_name` to silence it);
   - undefined names, but only when every module the file uses is indexed (never a guess);
   - calls to the project's own functions with no matching method (positional count, unknown
     keyword arguments).
