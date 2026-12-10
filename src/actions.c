@@ -1,5 +1,8 @@
 // Code actions: for a name that isn't defined, `using X` (a package of the environment, or a
 // standard library, whose index exports it); for an unused variable, renaming it to _name.
+// Every package `using` could load is searched: the environment's direct dependencies (and the
+// default environment's) and the standard libraries. Indexes not built yet are asked for; they
+// are there the next time (built once per version, in the background).
 #define _GNU_SOURCE
 #include "jls.h"
 
@@ -75,6 +78,20 @@ static void exporter(Module *m, void *ud) {
   snprintf(e->found[e->n++], sizeof e->found[0], "%s", m->name);
 }
 
+// the indexes of every module `using` could load from env (loaded from disk, else built)
+static void ready(const Env *e, const char *name) {
+  Module *m = index_module(e, name);
+  if (m) index_ready(m);
+}
+static void ready_stdlib(const char *name, void *ud) { ready(ud, name); }
+static void load_candidates(const Env *e) {
+  const Env *envs[2] = {e, env_default()};
+  for (int k = 0; k < 2; k++)
+    for (int i = 0; envs[k] && i < envs[k]->ndirect && (k == 0 || envs[1] != envs[0]); i++)
+      ready(envs[k], envs[k]->direct[i]);
+  env_foreach_stdlib(ready_stdlib, (void *)e);
+}
+
 Json *code_actions(Doc *d, const Json *params) {
   Json *out = json_arr();
   if (!d->an) return out;
@@ -90,6 +107,7 @@ Json *code_actions(Doc *d, const Json *params) {
     name[e - s] = 0;
     if (!strcmp(code, "undefined")) {
       Exporters ex = {name, env_of(d->path), {{0}}, 0};
+      load_candidates(ex.env);
       index_foreach_module(exporter, &ex);
       int line = using_line(d, s);
       for (int i = 0; i < ex.n; i++) {

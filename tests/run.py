@@ -494,6 +494,18 @@ def code_actions(c):
     r = c.request("textDocument/codeAction", {"textDocument": {"uri": uri(p)}, "range": und[0]["range"],
                                                "context": {"diagnostics": und}})
     ok(any(a["title"] == "Add `using LinearAlgebra`" for a in r), f"using action: {[a['title'] for a in r]}")
+    # a standard library no file uses: its index is loaded (or built, for next time)
+    q = tmp("act2.jl", "t = now()\n")
+    c.open(q)
+    und2 = [x for x in settle(c, q) if x["code"] == "undefined"]
+    titles = []
+    deadline = time.time() + 120
+    while "Add `using Dates`" not in titles and time.time() < deadline:
+        r2 = c.request("textDocument/codeAction", {"textDocument": {"uri": uri(q)}, "range": und2[0]["range"],
+                                                    "context": {"diagnostics": und2}})
+        titles = [a["title"] for a in r2]
+        time.sleep(0.5)
+    ok("Add `using Dates`" in titles, f"using a standard library nobody loaded: {titles}")
     un = [x for x in d if x["code"] == "unused"]
     r = c.request("textDocument/codeAction", {"textDocument": {"uri": uri(p)}, "range": un[0]["range"],
                                                "context": {"diagnostics": un}})

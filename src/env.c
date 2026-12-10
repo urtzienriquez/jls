@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,15 @@ bool env_is_stdlib(const char *name) {
   char p[PATH_MAX];
   snprintf(p, sizeof p, "%s/%s/src/%s.jl", stdlib_dir, name, name);
   return access(p, R_OK) == 0;
+}
+
+void env_foreach_stdlib(void (*fn)(const char *name, void *ud), void *ud) {
+  ask_julia();
+  DIR *dir = stdlib_dir[0] ? opendir(stdlib_dir) : NULL;
+  if (!dir) return;
+  for (struct dirent *e; (e = readdir(dir));)
+    if (e->d_name[0] != '.' && env_is_stdlib(e->d_name)) fn(e->d_name, ud);
+  closedir(dir);
 }
 
 // ---------------------------------------------------------------------------------------------

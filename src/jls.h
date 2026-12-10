@@ -223,6 +223,7 @@ Env *env_of(const char *path);
 Env *env_default(void);
 const Dep *env_dep(const Env *e, const char *name); // NULL if the environment doesn't have it
 bool env_is_stdlib(const char *name);               // a standard library of this Julia
+void env_foreach_stdlib(void (*fn)(const char *name, void *ud), void *ud);
 char *env_package_dir(const Env *e, const Dep *dep); // the package's source folder (malloc'd), or NULL
 
 // ---------------------------------------------------------------------------------------------

@@ -22,8 +22,9 @@ and, when you format, to run JuliaFormatter.
   - undefined names, but only when every module the file uses is indexed (never a guess);
   - calls to the project's own functions with no matching method (positional count, unknown
     keyword arguments).
-- **Code actions**: `using X` for an undefined name a package exports; rename an unused variable
-  to `_x`.
+- **Code actions**: `using X` for an undefined name a package exports (any direct dependency of
+  the environment, or a standard library; an index not built yet is there the next time); rename
+  an unused variable to `_x`.
 - **Formatting** (whole file or range) with JuliaFormatter, honouring `.JuliaFormatter.toml`.
 - Document and workspace **symbols**, **folding**, **selection ranges**, **document links**
   (`include`), **semantic tokens**, a **▶ Run testset** code lens (`jls.runTestset`, run by the
